@@ -152,6 +152,18 @@ jobs:
 
 > **⚠️ Note for Windows:** Both `\` and `/` path separators are accepted in `files` globs. If you need to match a literal glob metacharacter such as `[` or `]`, keep escaping the metacharacter itself in the pattern.
 
+**Use one publisher per release.** Matrix builds can run in parallel: give their artifacts distinct filenames, then collect them in one publish job that `needs` the builds. GitHub's [asset API](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset) does not replace file contents atomically. With `overwrite_files: true`, replacement deletes the old asset before uploading the new one. Competing writers can fail or leave no asset, even if one job reports success. Identical contents do not make concurrent uploads safe.
+
+If multiple tag-triggered workflow runs in the same repository can publish the same tag, use the same job-level group in **every** publisher:
+
+```yaml
+concurrency:
+  group: publish-release-${{ github.ref }}
+  cancel-in-progress: false
+```
+
+Key the group on the actual target repository and tag if they differ from the triggering ref. Concurrency groups do not coordinate across repositories or guarantee FIFO order. `preserve_order` orders uploads only within one invocation; `overwrite_files: false` skips a file already seen but is not a lock.
+
 If your release assets are generated under a subdirectory, set `working_directory`
 and keep the `files` patterns relative to that directory.
 
@@ -212,6 +224,10 @@ comparison range does not match the release series you want to publish.
     generate_release_notes: true
 ```
 
+On reruns, `generate_release_notes: true` replaces the existing release body with
+fresh notes unless `append_body: true` is set. To keep a manual introduction,
+supply it via `body` or `body_path` on each run.
+
 ### 💅 Customizing
 
 #### inputs
@@ -225,7 +241,7 @@ The following are optional as `step.with` keys
 \| `draft` | Boolean | Keep the release as a draft. Defaults to false. When reusing an existing draft release, set this to true to keep it draft; omit it to publish after upload. |
 \| `prerelease` | Boolean | Indicator of whether or not is a prerelease |
 \| `preserve_order` | Boolean | Upload assets sequentially in the provided order. This controls the action's upload behavior, but it does not control the final asset ordering that GitHub may display on the release page or return from the Releases API. |
-\| `files` | String | Newline-delimited globs of paths to assets to upload for release. Escape glob metacharacters when you need to match a literal filename that contains them, such as `[` or `]`. `~/...` expands to the runner home directory. On Windows, both `\` and `/` separators are accepted. GitHub may normalize raw asset filenames that contain special characters; the action restores the asset label when possible, but the final download name remains GitHub-controlled. |
+\| `files` | String | Newline-delimited globs of paths to assets to upload for release. Overlapping globs upload each matched path once, at its first match. Escape glob metacharacters when you need to match a literal filename that contains them, such as `[` or `]`. `~/...` expands to the runner home directory. On Windows, both `\` and `/` separators are accepted. GitHub may normalize raw asset filenames that contain special characters; the action restores the asset label when possible, but the final download name remains GitHub-controlled. |
 \| `working_directory` | String | Base directory to resolve `files` globs against. Use this when release assets live under a subdirectory. If omitted, the action resolves `files` from `${{ github.workspace }}`. |
 \| `overwrite_files` | Boolean | Indicator of whether files should be overwritten when they already exist. Defaults to true |
 \| `name` | String | Name of the release. defaults to tag name |
@@ -245,7 +261,10 @@ attempted first, then falling back on `body` if the path can not be read from.
 
 💡 When the release info keys (such as `name`, `body`, `prerelease`, etc.) are not
 explicitly set and there is already an existing release for the tag, the release
-will retain its original info.
+will retain its original info. Uploading assets to an existing release does not
+require a release metadata update when its requested values are unchanged.
+Other edits also leave `target_commitish` out of the update unless it changes.
+If a requested metadata change is denied, the action fails before uploading.
 
 💡 Draft status is handled separately during finalization. If the action reuses an
 existing draft release, set `draft: true` to keep it draft; if `draft` is omitted,
