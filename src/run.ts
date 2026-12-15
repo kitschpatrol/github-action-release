@@ -1,10 +1,21 @@
 import { setFailed, setOutput } from '@actions/core';
 import { getOctokit } from '@actions/github';
 import { env } from 'process';
-import { GitHubReleaser, release, finalizeRelease, upload, listReleaseAssets } from './github';
+import { GitHubReleaser, release, finalizeRelease, type RemoteAsset } from './github';
+import {
+  upload,
+  listReleaseAssets,
+  missingReceipts,
+  planReleaseAssets,
+  validateAssetPaths,
+} from './assets';
 import { errorMessage, isTag, parseConfig, paths, unmatchedPatterns, uploadUrl } from './util';
+import { requestBudget, uploadQueue } from './upload-queue';
+import { ReplacementGate, replacementLimit } from './replacement';
+import { checkDigest } from './upload-transport';
 
 export async function run(): Promise<void> {
+  const admission = new ReplacementGate();
   try {
     const config = parseConfig(env);
     if (!config.input_tag_name && !isTag(config.github_ref) && !config.input_draft) {
@@ -21,30 +32,15 @@ export async function run(): Promise<void> {
       });
     }
 
-    const gh = getOctokit(config.github_token, {
-      throttle: {
-        onRateLimit: (retryAfter, options) => {
-          console.warn(`Request quota exhausted for request ${options.method} ${options.url}`);
-          if (options.request.retryCount === 0) {
-            console.log(`Retrying after ${retryAfter} seconds!`);
-            return true;
-          }
-        },
-        onSecondaryRateLimit: (_retryAfter, options) => {
-          // does not retry, only logs a warning
-          console.warn(
-            `Secondary rate limit detected for request ${options.method} ${options.url}`,
-          );
-        },
-      },
-    });
-    const releaser = new GitHubReleaser(gh);
-    const releaseResult = await release(config, releaser);
-    let rel = releaseResult.release;
-    const releaseWasCreated = releaseResult.created;
-    let uploadedAssetIds: Set<number> = new Set();
-    if (config.input_files && config.input_files.length > 0) {
-      const files = paths(config.input_files, config.input_working_directory);
+    const releaser = new GitHubReleaser(getOctokit(config.github_token), admission);
+    const budget =
+      config.input_files?.length && !config.input_preserve_order ? requestBudget() : undefined;
+    const sizes = new Map<string, number>();
+    const files = config.input_files?.length
+      ? paths(config.input_files, config.input_working_directory, sizes)
+      : [];
+    if (config.input_files?.length) {
+      validateAssetPaths(files);
       if (files.length === 0) {
         if (config.input_fail_on_unmatched_files) {
           throw new Error(`⚠️ ${config.input_files} does not include a valid file.`);
@@ -52,56 +48,94 @@ export async function run(): Promise<void> {
           console.warn(`🤔 ${config.input_files} does not include a valid file.`);
         }
       }
-      const currentAssets = rel.assets;
-
-      const uploadFile = async (path: string) => {
-        const json = await upload(
-          config,
-          releaser,
-          uploadUrl(rel.upload_url),
-          path,
-          currentAssets,
+    }
+    const releaseResult = await release(config, releaser, undefined, files);
+    let rel = releaseResult.release;
+    const releaseWasCreated = releaseResult.created;
+    const uploaded = new Map<number, Pick<RemoteAsset, 'name' | 'size'>>();
+    const digests = new Map<number, string>();
+    if (files.length) {
+      const targets = planReleaseAssets(files, rel, config.input_overwrite_files !== false);
+      if (config.input_overwrite_files !== false)
+        admission.authorize(
+          config.github_repository,
           rel.id,
+          Array.from(targets.values(), (asset) => asset.id),
         );
-        return json ? (json.id as number) : undefined;
-      };
-
-      let results: (number | undefined)[];
-      if (!config.input_preserve_order) {
-        results = await Promise.all(files.map(uploadFile));
-      } else {
-        results = [];
-        for (const path of files) {
-          results.push(await uploadFile(path));
-        }
-      }
-
-      uploadedAssetIds = new Set(results.filter((id): id is number => id !== undefined));
+      const receipts = { digests, originals: new Set(rel.assets.map((asset) => asset.id)) };
+      const url = uploadUrl(rel.upload_url);
+      await uploadQueue(
+        files,
+        sizes,
+        !!config.input_preserve_order,
+        async (path, read) => {
+          const target = targets.get(path);
+          const asset = await upload(config, releaser, url, path, target, rel.id, receipts, read);
+          if (!asset) return;
+          const receipt = { name: asset.name, size: asset.size };
+          uploaded.set(asset.id, receipt);
+          if (target) {
+            const digest = digests.get(asset.id);
+            let verified = !!digest && checkDigest(asset, digest) === 'verified';
+            // With no receipt digest, verify the new ID against the provider
+            // before reusing capacity. A small set can use the final listing.
+            if (!verified && targets.size > replacementLimit) {
+              await listReleaseAssets(
+                config,
+                releaser,
+                rel,
+                new Map([[asset.id, receipt]]),
+                digests,
+              );
+              verified = true;
+            }
+            admission.received(target.id, verified);
+          }
+        },
+        budget,
+        admission,
+      );
     }
 
+    // Verify the selected release while it is still possible to withhold publication.
+    let inventory = uploaded.size
+      ? await listReleaseAssets(config, releaser, rel, uploaded, digests)
+      : [];
+    admission.reconciled();
     console.log('Finalizing release...');
+    const before = rel;
     rel = await finalizeRelease(config, releaser, rel, releaseWasCreated);
-
-    // Draft releases use temporary "untagged-..." URLs for assets.
-    // URLs will be changed to correct ones once the release is published.
-    console.log('Getting assets list...');
-    let assets: any[] = [];
-    if (uploadedAssetIds.size > 0) {
-      const updatedAssets = await listReleaseAssets(config, releaser, rel);
-      assets = updatedAssets
-        .filter((asset) => uploadedAssetIds.has(asset.id))
-        .map((asset) => {
-          const { uploader, ...rest } = asset;
-          return rest;
-        });
+    if (uploaded.size && rel.id !== before.id)
+      throw new Error('Release ID changed after uploading assets');
+    if (uploaded.size && before.draft && !rel.draft) {
+      // Published URLs must come from the published response, never the draft.
+      const incomplete = missingReceipts(rel.assets, uploaded, digests).size > 0;
+      const temporary = (asset: RemoteAsset) =>
+        uploaded.has(asset.id) &&
+        typeof asset.browser_download_url === 'string' &&
+        asset.browser_download_url.includes('/download/untagged-') &&
+        !asset.browser_download_url.includes(`/download/${rel.tag_name}/`);
+      inventory =
+        incomplete || rel.assets.some(temporary)
+          ? await listReleaseAssets(config, releaser, rel, uploaded, digests)
+          : rel.assets;
+      if (inventory.some(temporary))
+        throw new Error('Published release still has temporary asset URLs');
     }
+    const assets = inventory
+      .filter((asset) => uploaded.has(asset.id))
+      .map(({ uploader, ...asset }) => asset);
     setOutput('assets', assets);
 
     console.log(`🎉 Release ready at ${rel.html_url}`);
     setOutput('url', rel.html_url);
     setOutput('id', rel.id.toString());
+    setOutput('created', String(releaseWasCreated && rel.id === releaseResult.release.id));
+    setOutput('tag_name', rel.tag_name);
     setOutput('upload_url', rel.upload_url);
+    setOutput('body', rel.body ?? '');
   } catch (error: unknown) {
+    admission.warnUnresolved();
     setFailed(errorMessage(error));
   }
 }

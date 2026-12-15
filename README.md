@@ -256,6 +256,9 @@ The following are optional as `step.with` keys
 \| `append_body` | Boolean | Append to existing body instead of overwriting it |
 \| `make_latest` | String | Specifies whether this release should be set as the latest release for the repository. Drafts and prereleases cannot be set as latest. Can be `true`, `false`, or `legacy`. Uses GitHub api defaults if not provided |
 
+The combined release body, including generated notes, is limited to 125,000 Unicode
+code points. The action warns and truncates longer text before sending it.
+
 💡 When providing a `body` and `body_path` at the same time, `body_path` will be
 attempted first, then falling back on `body` if the path can not be read from.
 
@@ -266,11 +269,59 @@ require a release metadata update when its requested values are unchanged.
 Other edits also leave `target_commitish` out of the update unless it changes.
 If a requested metadata change is denied, the action fails before uploading.
 
+Parallel uploads keep at most eight asset files open. Small files (up to
+16 KiB) can be read and closed before transmission, allowing more requests
+to overlap when the runner has enough resources. Larger files stream in
+bounded chunks. `preserve_order: true` uploads one file at a time in the
+original order regardless of size.
+
+**Performance on reruns:** replacing an existing asset requires a delete
+followed by an upload. The action allows fewer simultaneous replacements
+than new uploads, so replacing many small files can take longer than in
+v3.0.6, especially on high-latency connections. This also affects batches
+that mix replacements and new files. The default still replaces identical
+files. Set `overwrite_files: false` only when you intend to keep **all**
+existing matches, even if their contents differ.
+
+Give each file a distinct release name, even with `preserve_order: true`.
+Overlapping patterns selecting the same path are fine. Different paths with
+the same basename or a known normalized name (for example `my file.zip`
+and `my.file.zip`) fail before release creation. An exact asset filename
+takes precedence over unrelated display labels. A label alone is not
+permission to delete. Resolve ambiguous names manually; an upload conflict
+never authorizes deleting another asset.
+
+The action opens a replacement file before deleting the original. At most
+eight replacements can be unresolved in one invocation. On a terminal upload
+or delete failure it stops admitting deletions and lets started work finish,
+including uploads whose originals have already been deleted. A failed upload
+can leave the name missing. This is **not** a limit of eight files lost across
+a run or repeated interruptions; successful replacement also removes the old ID.
+
+Before rerunning, inspect the reported original IDs and current release inventory.
+Check contents by asset ID, not just a cached download URL. The provider may have
+accepted a write without returning a response. Rerunning with the intended files
+can restore missing names, not previous versions or IDs.
+A failed upload is not treated as successful just because an asset with the
+same name is visible. Label restoration is best effort and only updates the
+asset ID returned by the upload.
+When the provider supplies a SHA-256 digest, the action compares it with the
+bytes streamed to that upload. A mismatch fails the step without another write.
+Before publishing a draft the action checks upload receipts against the release
+inventory, including any available SHA-256 digests. A mismatch, inconsistent
+identity, or missing upload blocks publication. This cannot undo writes to an
+already published release or prevent changes after verification.
+Providers without SHA-256 digests retain normal upload behavior; a successful
+response is not independent proof of the stored bytes.
+
 💡 Draft status is handled separately during finalization. If the action reuses an
 existing draft release, set `draft: true` to keep it draft; if `draft` is omitted,
 the action will publish that draft after uploading assets.
 
-💡 GitHub immutable releases lock assets after publication. Standard releases in this
+💡 GitHub immutable releases lock assets after publication. When the provider
+reports `immutable: true`, the action refuses asset additions and replacements
+before sending mutations. Metadata-only edits and skipping existing files
+with `overwrite_files: false` remain supported. Standard releases in this
 action already upload assets before publishing, but prereleases stay published by
 default so `release.prereleased` workflows keep firing. On an immutable-release
 repository, use `draft: true` for prereleases that upload assets, then publish that
@@ -292,10 +343,43 @@ The following outputs can be accessed via `${{ steps.<step-id>.outputs }}` from 
 | ------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `url`        | String | Github.com URL for the release                                                                                                                                                                                           |
 | `id`         | String | Release ID                                                                                                                                                                                                               |
+| `created`    | String | `true` if this step created the final release, including a new draft or prerelease. `false` if it reused a release, even when publishing an existing draft.                                                              |
+| `tag_name`   | String | Tag name returned by the API for the final release.                                                                                                                                                                      |
 | `upload_url` | String | URL for uploading assets to the release                                                                                                                                                                                  |
+| `body`       | String | Final release body returned by the API, or an empty string if the body is null or absent.                                                                                                                                |
 | `assets`     | String | JSON array containing information about each updated (newly uploaded or overwritten) asset, in the format given [here](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) (minus the `uploader` field) |
 
+If an uploaded ID is missing from the inventory, the action refreshes once
+and fails if it is still absent. After publishing, `assets` uses the published
+response or a fresh listing, never the draft's temporary download URL.
+A current asset ID does not invalidate caches of a previously used public URL.
+
+To run a later step only when the `release` step created a release, use
+`if: steps.release.outputs.created == 'true'`. This checks creation, not publication.
+When the response to creation is lost and the action recovers a matching
+release, `created` is `false` because ownership could not be confirmed.
+
 As an example, you can use `${{ fromJSON(steps.<step-id>.outputs.assets)[0].browser_download_url }}` to get the download URL of the first asset.
+
+`body` includes generated, appended, or existing notes as returned by the release API.
+It reflects any truncation before publication, so it may differ from the original input.
+
+Treat release notes as untrusted text. Pass them through `env` and quote the variable
+rather than inserting an expression directly into a shell script:
+
+```yaml
+# After a release step with id: release that declares the body output:
+- name: Save release notes
+  shell: bash
+  env:
+    RELEASE_BODY: ${{ steps.release.outputs.body }}
+  run: printf '%s' "$RELEASE_BODY" > release-notes.md
+```
+
+Large bodies can exceed the runner's environment variable limits. Promoting
+`assets` and `body` to job outputs counts their **combined** size toward GitHub's
+1 MB per job and 50 MB per workflow run limits, estimated using UTF-16.
+For large releases, pass just `id` and fetch the body directly into a file.
 
 #### environment variables
 

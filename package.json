@@ -33,7 +33,7 @@
     "lint": "ksc-mdat lint && ksc-prettier lint",
     "release": "pnpm run build && bumpp --commit 'Release: %s' --all && ./scripts/sync-major-tag.sh",
     "test": "vitest --coverage",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "@actions/core": "^3.0.1",
