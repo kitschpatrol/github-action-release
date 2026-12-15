@@ -16,9 +16,15 @@ Optimize for stability, reproducibility, and clear user value over broad rewrite
 ## Current Architecture
 
 - `src/main.ts` is the action bootstrap; `src/run.ts` orchestrates config parsing, validation, release creation/update, asset uploads, finalization, and outputs.
-- `src/github.ts` owns release semantics: lookup, create/update/finalize, asset upload, race handling, and GitHub API interaction.
-- `src/util.ts` owns parsing and path normalization.
-- Keep behavior-specific logic in `src/github.ts` or `src/util.ts`; avoid growing `src/main.ts` with ad-hoc feature branches.
+- `src/github.ts` owns release discovery, lifecycle and API adaptation. `src/metadata.ts` plans changes without filesystem or network access.
+- `src/assets.ts` reconciles assets and final output IDs. `src/upload-queue.ts` budgets requests, handles and small snapshots. `src/upload-transport.ts` owns streamed handles.
+- Plan one original ID per replacement. Labels and 422 responses never expand that authority. Stop DELETE admission at terminal headers, drain started work and reconcile IDs and digests before publishing.
+- Limit unresolved replacements to eight per invocation. Track missing names and uncertain writes separately. Neither worker count nor a successful rerun bounds cumulative loss or restores old IDs.
+- Benchmark creation and overwrite separately. A rename is visible, not an atomic swap. Never infer ownership from a temporary filename or assume an old public URL follows the current ID.
+- `src/api-errors.ts` inspects provider errors; `src/retry.ts` bounds retry decisions. `src/util.ts` parses inputs and normalizes paths.
+- Keep metadata preparation failures distinct from mutation failures. Reconcile ambiguous writes before considering a replay; never retry a consumed upload stream.
+- Validate local replacement readiness and the remote asset ID before deleting. Replacement is not atomic; preserve the single-publisher contract.
+- Only an upload receipt establishes asset identity. A name, label or equal digest does not. Never discard a confirmed digest mismatch on a later refresh.
 
 ## Bug-Fix Workflow
 
@@ -59,6 +65,8 @@ For code changes, run:
 - `pnpm test`
 
 For runtime changes, test the committed bundle against the previous behavior and exact candidate SHA in [the consumer testbed](https://github.com/ruitest2/action-gh-release-test). Follow [RELEASE.md](RELEASE.md) for the full qualification gate. Keep run links and historical findings in the testbed's version journal, not here.
+
+Test actual HTTP requests and resulting state, not just callback configuration. Use the reviewed candidate gate on immutable upstream heads and requalify when head or base changes. Never run untrusted code with write credentials. Clean up only fixtures owned by the current run and verify their absence.
 
 ## Release and Triage Conventions
 

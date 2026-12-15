@@ -1,68 +1,26 @@
 import { GitHub } from '@actions/github/lib/utils';
-import { statSync } from 'fs';
-import { open, type FileHandle } from 'fs/promises';
-import { lookup } from 'mime-types';
-import { basename } from 'path';
-import { alignAssetName, Config, errorMessage, isTag, normalizeTagName, releaseBody } from './util';
+import type { UploadBody } from './upload-transport';
+import { readWithBackoff, sleep, RetryExhaustedError, RetryFailure, withRetries } from './retry';
+import {
+  asRecord,
+  getErrorStatus,
+  getValidationErrors,
+  hasValidationErrorCode,
+} from './api-errors';
+import { planCreation, planUpdate } from './metadata';
+import { planReleaseAssets } from './assets';
+import type { ReplacementGate } from './replacement';
+import { Config, errorMessage, isTag, normalizeTagName, releaseBody } from './util';
 
 type GitHub = InstanceType<typeof GitHub>;
 
-type UploadChunk = ArrayBuffer | Uint8Array<ArrayBufferLike>;
-type UploadBody = ReadableStream<Uint8Array<ArrayBufferLike>>;
-type UnknownRecord = Record<string, unknown>;
-
-const asRecord = (value: unknown): UnknownRecord | undefined =>
-  typeof value === 'object' && value !== null ? (value as UnknownRecord) : undefined;
-
-const getErrorStatus = (error: unknown): number | undefined => {
-  const errorRecord = asRecord(error);
-  if (typeof errorRecord?.status === 'number') {
-    return errorRecord.status;
-  }
-
-  const response = asRecord(errorRecord?.response);
-  return typeof response?.status === 'number' ? response.status : undefined;
-};
-
-const getResponseData = (error: unknown): UnknownRecord | undefined => {
-  const response = asRecord(asRecord(error)?.response);
-  return asRecord(response?.data);
-};
-
-const getErrorMessage = (error: unknown): string | undefined => {
-  const message = asRecord(error)?.message;
-  return typeof message === 'string' ? message : undefined;
-};
-
-const getRequestUrl = (error: unknown): string | undefined => {
-  const request = asRecord(asRecord(error)?.request);
-  return typeof request?.url === 'string' ? request.url : undefined;
-};
-
-const getValidationErrors = (error: unknown): unknown[] => {
-  const errors = getResponseData(error)?.errors;
-  return Array.isArray(errors) ? errors : [];
-};
-
-const hasValidationErrorCode = (error: unknown, code: string): boolean =>
-  asRecord(getValidationErrors(error)[0])?.code === code;
-
-const fileUploadStream = (fileHandle: FileHandle): UploadBody => {
-  const source = fileHandle.readableWebStream() as ReadableStream<UploadChunk>;
-  return source.pipeThrough(
-    new TransformStream<UploadChunk, Uint8Array<ArrayBufferLike>>({
-      transform(chunk, controller) {
-        controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
-      },
-    }),
-  );
-};
-
-export interface ReleaseAsset {
+export interface RemoteAsset extends Record<string, unknown> {
+  id: number;
   name: string;
-  mime: string;
-  size: number;
+  label?: string | null;
 }
+
+export type UploadResponse = { status: number; data: RemoteAsset };
 
 export interface Release {
   id: number;
@@ -74,7 +32,8 @@ export interface Release {
   target_commitish: string;
   draft: boolean;
   prerelease: boolean;
-  assets: Array<{ id: number; name: string; label?: string | null }>;
+  assets: RemoteAsset[];
+  immutable?: boolean;
 }
 
 export interface ReleaseResult {
@@ -130,7 +89,6 @@ type ReleaseMutationParams = {
   owner: string;
   repo: string;
   tag_name: string;
-  name: string;
   body: string | undefined;
   draft: boolean | undefined;
   prerelease: boolean | undefined;
@@ -141,6 +99,18 @@ type ReleaseMutationParams = {
   previous_tag_name?: string;
 };
 
+class ReleaseNotesError extends Error {
+  readonly status: number | undefined;
+
+  constructor(tag: string, cause: unknown) {
+    super(`Failed to generate release notes for ${tag}: ${errorMessage(cause)}`, { cause });
+    this.name = 'ReleaseNotesError';
+    this.status = getErrorStatus(cause);
+  }
+}
+
+type CreateReleaseParams = ReleaseMutationParams & { name: string };
+type UpdateReleaseParams = ReleaseMutationParams & { release_id: number; name?: string };
 class ReleaseCreationError extends Error {
   readonly status = 404;
 
@@ -175,15 +145,20 @@ const releaseCreation404Message = (
   return `GitHub returned 404 while creating the release. ${repositoryAccessGuidance(owner, repo)}${discussionGuidance} GitHub response: ${errorMessage(error)}`;
 };
 
+export type AssetMatcher = (asset: RemoteAsset) => boolean;
+
 export interface Releaser {
+  getRelease(params: {
+    owner: string;
+    repo: string;
+    release_id: number;
+  }): Promise<{ data: Release }>;
+
   getReleaseByTag(params: { owner: string; repo: string; tag: string }): Promise<{ data: Release }>;
 
-  createRelease(params: ReleaseMutationParams): Promise<{ data: Release }>;
+  createRelease(params: CreateReleaseParams): Promise<{ data: Release }>;
 
-  updateRelease(
-    params: ReleaseMutationParams & { release_id: number },
-    existingTarget: string,
-  ): Promise<{ data: Release }>;
+  updateRelease(params: UpdateReleaseParams, existingTarget: string): Promise<{ data: Release }>;
 
   finalizeRelease(params: {
     owner: string;
@@ -197,13 +172,14 @@ export interface Releaser {
     owner: string;
     repo: string;
     tag: string;
+    requireReadableMatches?: boolean;
   }): AsyncIterable<{ data: Release[] }>;
 
-  listReleaseAssets(params: {
-    owner: string;
-    repo: string;
-    release_id: number;
-  }): Promise<Array<{ id: number; name: string; label?: string | null; [key: string]: any }>>;
+  // Recovery callers need only the first match; implementations may return the full list.
+  listReleaseAssets(
+    params: { owner: string; repo: string; release_id: number },
+    firstMatch?: AssetMatcher,
+  ): Promise<RemoteAsset[]>;
 
   deleteReleaseAsset(params: {
     owner: string;
@@ -220,7 +196,7 @@ export interface Releaser {
     asset_id: number;
     name: string;
     label: string;
-  }): Promise<{ data: any }>;
+  }): Promise<{ data: RemoteAsset }>;
 
   uploadReleaseAsset(params: {
     url: string;
@@ -228,13 +204,36 @@ export interface Releaser {
     mime: string;
     token: string;
     data: UploadBody;
-  }): Promise<{ status: number; data: any }>;
+  }): Promise<UploadResponse>;
+}
+
+const notesLimit = 125000;
+
+function limitedBody(input: string): string {
+  if (input.length <= notesLimit) return input;
+  // GitHub counts Unicode code points rather than UTF-16 code units.
+  let end = 0;
+  for (let count = 0; count < notesLimit && end < input.length; count++) {
+    end += input.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return input.slice(0, end);
 }
 
 export class GitHubReleaser implements Releaser {
   github: GitHub;
-  constructor(github: GitHub) {
+  constructor(
+    github: GitHub,
+    private readonly admission?: ReplacementGate,
+  ) {
     this.github = github;
+  }
+
+  getRelease(params: {
+    owner: string;
+    repo: string;
+    release_id: number;
+  }): Promise<{ data: Release }> {
+    return readWithBackoff(() => this.github.rest.repos.getRelease(params));
   }
 
   getReleaseByTag(params: {
@@ -242,7 +241,7 @@ export class GitHubReleaser implements Releaser {
     repo: string;
     tag: string;
   }): Promise<{ data: Release }> {
-    return this.github.rest.repos.getReleaseByTag(params);
+    return readWithBackoff(() => this.github.rest.repos.getReleaseByTag(params));
   }
 
   async getReleaseNotes(params: ReleaseNotesParams): Promise<{
@@ -251,7 +250,11 @@ export class GitHubReleaser implements Releaser {
       body: string;
     };
   }> {
-    return await this.github.rest.repos.generateReleaseNotes(params);
+    try {
+      return await this.github.rest.repos.generateReleaseNotes(params);
+    } catch (error) {
+      throw new ReleaseNotesError(params.tag_name, error);
+    }
   }
 
   private async prepareReleaseMutation<T extends ReleaseMutationParams>(
@@ -287,17 +290,19 @@ export class GitHubReleaser implements Releaser {
   }
 
   truncateReleaseNotes(input: string): string {
-    // release notes can be a maximum of 125000 characters
-    const githubNotesMaxCharLength = 125000;
-    return input.substring(0, githubNotesMaxCharLength - 1);
+    const body = limitedBody(input);
+    if (body !== input) {
+      console.warn(`Release notes exceed ${notesLimit} characters; truncating the combined body.`);
+    }
+    return body;
   }
 
-  async createRelease(params: ReleaseMutationParams): Promise<{ data: Release }> {
+  async createRelease(params: CreateReleaseParams): Promise<{ data: Release }> {
     return this.github.rest.repos.createRelease(await this.prepareReleaseMutation(params));
   }
 
   async updateRelease(
-    params: ReleaseMutationParams & { release_id: number },
+    params: UpdateReleaseParams,
     existingTarget: string,
   ): Promise<{ data: Release }> {
     const update = await this.prepareReleaseMutation(params);
@@ -328,20 +333,20 @@ export class GitHubReleaser implements Releaser {
     owner,
     repo,
     tag,
+    requireReadableMatches,
   }: {
     owner: string;
     repo: string;
     tag: string;
+    requireReadableMatches?: boolean;
   }): AsyncIterable<{ data: Release[] }> {
     let cursor: string | null = null;
     do {
       let page: ReleaseMetadataPage;
       try {
-        page = await this.github.graphql<ReleaseMetadataPage>(releaseMetadataQuery, {
-          owner,
-          repo,
-          cursor,
-        });
+        page = await readWithBackoff(() =>
+          this.github.graphql<ReleaseMetadataPage>(releaseMetadataQuery, { owner, repo, cursor }),
+        );
       } catch (error) {
         // REST-compatible servers such as Gitea may have no GraphQL endpoint.
         if (cursor !== null || ![404, 405, 501].includes(getErrorStatus(error) ?? 0)) {
@@ -362,7 +367,7 @@ export class GitHubReleaser implements Releaser {
         if (node?.tagName !== tag) continue;
         if (node.databaseId === null) throw new Error(`Missing release ID for tag ${tag}`);
         try {
-          const { data } = await this.github.rest.repos.getRelease({
+          const { data } = await this.getRelease({
             owner,
             repo,
             release_id: node.databaseId,
@@ -370,7 +375,7 @@ export class GitHubReleaser implements Releaser {
           matches.push(data);
         } catch (error) {
           // Another job may have removed this draft since the metadata page was read.
-          if (getErrorStatus(error) !== 404) throw error;
+          if (requireReadableMatches || getErrorStatus(error) !== 404) throw error;
         }
       }
       yield { data: matches };
@@ -380,14 +385,20 @@ export class GitHubReleaser implements Releaser {
     } while (true);
   }
 
-  async listReleaseAssets(params: {
-    owner: string;
-    repo: string;
-    release_id: number;
-  }): Promise<Array<{ id: number; name: string; label?: string | null; [key: string]: any }>> {
-    return this.github.paginate(this.github.rest.repos.listReleaseAssets, {
-      ...params,
-      per_page: 100,
+  async listReleaseAssets(
+    params: { owner: string; repo: string; release_id: number },
+    firstMatch?: AssetMatcher,
+  ): Promise<RemoteAsset[]> {
+    const route = this.github.rest.repos.listReleaseAssets;
+    const options = { ...params, per_page: 100 };
+    if (!firstMatch) {
+      return this.github.paginate(route, options);
+    }
+    return this.github.paginate(route, options, ({ data }, done) => {
+      const match = data.find(firstMatch);
+      if (!match) return [];
+      done();
+      return [match];
     });
   }
 
@@ -397,9 +408,22 @@ export class GitHubReleaser implements Releaser {
     release_id: number;
     asset_id: number;
   }): Promise<void> {
+    const send = () => this.deleteAssetById(params);
+    return this.admission ? this.admission.remove(params, send) : send();
+  }
+
+  private async deleteAssetById(params: {
+    owner: string;
+    repo: string;
+    release_id: number;
+    asset_id: number;
+  }) {
     const { release_id, ...githubParams } = params;
     try {
-      await this.github.rest.repos.deleteReleaseAsset(githubParams);
+      await this.github.rest.repos.deleteReleaseAsset({
+        ...githubParams,
+        ...(this.admission && { request: this.admission.request('delete') }),
+      });
     } catch (error: unknown) {
       if (getErrorStatus(error) !== 404) {
         throw error;
@@ -408,9 +432,10 @@ export class GitHubReleaser implements Releaser {
       try {
         await this.github.request(
           'DELETE /repos/{owner}/{repo}/releases/{release_id}/assets/{asset_id}',
-          params,
+          { ...params, ...(this.admission && { request: this.admission.request('fallback') }) },
         );
       } catch (fallbackError: unknown) {
+        if (this.admission?.isSuspension(fallbackError)) throw fallbackError;
         throw new AggregateError(
           [error, fallbackError],
           `Failed to delete release asset ${params.asset_id}. GitHub endpoint: ${errorMessage(
@@ -431,8 +456,11 @@ export class GitHubReleaser implements Releaser {
     asset_id: number;
     name: string;
     label: string;
-  }): Promise<{ data: any }> {
-    return await this.github.rest.repos.updateReleaseAsset(params);
+  }): Promise<{ data: RemoteAsset }> {
+    return await this.github.rest.repos.updateReleaseAsset({
+      ...params,
+      ...(this.admission && { request: this.admission.request('label') }),
+    });
   }
 
   async uploadReleaseAsset(params: {
@@ -441,12 +469,16 @@ export class GitHubReleaser implements Releaser {
     mime: string;
     token: string;
     data: UploadBody;
-  }): Promise<{ status: number; data: any }> {
-    return this.github.request({
+  }): Promise<UploadResponse> {
+    // Fetch computes Content-Length for a snapshot. Supplying it as well
+    // duplicates the header. Never let a redirect replay a buffered POST.
+    const buffered = Buffer.isBuffer(params.data);
+    return this.github.request<RemoteAsset>({
       method: 'POST',
       url: params.url,
+      request: this.admission?.request('upload') ?? { redirect: 'error' },
       headers: {
-        'content-length': `${params.size}`,
+        ...(!buffered && { 'content-length': `${params.size}` }),
         'content-type': params.mime,
         authorization: `token ${params.token}`,
       },
@@ -455,268 +487,29 @@ export class GitHubReleaser implements Releaser {
   }
 }
 
-export const asset = (path: string): ReleaseAsset => {
-  return {
-    name: basename(path),
-    mime: mimeOrDefault(path),
-    size: statSync(path).size,
-  };
-};
-
-export const mimeOrDefault = (path: string): string => {
-  return lookup(path) || 'application/octet-stream';
-};
-
-const releaseAssetMatchesName = (
-  name: string,
-  asset: { name: string; label?: string | null },
-): boolean => asset.name === name || asset.name === alignAssetName(name) || asset.label === name;
-
-const isReleaseAssetUpdateNotFound = (error: unknown): boolean => {
-  const errorStatus = getErrorStatus(error);
-  const requestUrl = getRequestUrl(error);
-  const message = getErrorMessage(error);
-  const isReleaseAssetRequest =
-    typeof requestUrl === 'string' &&
-    (/\/releases\/assets\//.test(requestUrl) || /\/releases\/\d+\/assets(?:\?|$)/.test(requestUrl));
-
-  return (
-    errorStatus === 404 &&
-    (isReleaseAssetRequest ||
-      (typeof message === 'string' && message.includes('update-a-release-asset')))
-  );
-};
-
-const isImmutableReleaseAssetUploadFailure = (error: unknown): boolean => {
-  const errorStatus = getErrorStatus(error);
-  const message = getResponseData(error)?.message ?? getErrorMessage(error);
-
-  return errorStatus === 422 && /immutable release/i.test(String(message));
-};
-
-const immutableReleaseAssetUploadMessage = (
-  name: string,
-  prerelease: boolean | undefined,
-): string =>
-  prerelease
-    ? `Cannot upload asset ${name} to an immutable release. GitHub only allows asset uploads before a release is published, but draft prereleases publish with the release.published event instead of release.prereleased. If you need prereleases with assets on an immutable-release repository, keep the release as a draft with draft: true, then publish it later from that draft and subscribe downstream workflows to release.published.`
-    : `Cannot upload asset ${name} to an immutable release. GitHub only allows asset uploads before a release is published, so upload assets to a draft release before you publish it.`;
-
-export const upload = async (
-  config: Config,
-  releaser: Releaser,
-  url: string,
-  path: string,
-  currentAssets: Array<{ id: number; name: string; label?: string | null }>,
-  releaseId: number,
-): Promise<any> => {
-  const [owner, repo] = config.github_repository.split('/');
-  const { name, mime, size } = asset(path);
-  const currentAsset = currentAssets.find(
-    // GitHub can rewrite uploaded asset names, so compare against both the raw name
-    // GitHub returns and the restored label we set when available.
-    (currentAsset) => releaseAssetMatchesName(name, currentAsset),
-  );
-  if (currentAsset) {
-    if (config.input_overwrite_files === false) {
-      console.log(`Asset ${name} already exists and overwrite_files is false...`);
-      return null;
-    } else {
-      console.log(`♻️ Deleting previously uploaded asset ${name}...`);
-      await releaser.deleteReleaseAsset({
-        asset_id: currentAsset.id || 1,
-        owner,
-        repo,
-        release_id: releaseId,
-      });
-    }
-  }
-  console.log(`⬆️ Uploading ${name}...`);
-  const endpoint = new URL(url);
-  endpoint.searchParams.append('name', name);
-  const findReleaseAsset = async (
-    matches: (asset: { id: number; name: string; label?: string | null }) => boolean,
-    attempts: number = 3,
-  ) => {
-    if (releaseId === undefined) {
-      return undefined;
-    }
-
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      const latestAssets = await releaser.listReleaseAssets({
-        owner,
-        repo,
-        release_id: releaseId,
-      });
-      const latestAsset = latestAssets.find(matches);
-      if (latestAsset) {
-        return latestAsset;
-      }
-
-      if (attempt < attempts) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-      }
-    }
-
-    return undefined;
-  };
-  const uploadAsset = async () => {
-    const fh = await open(path);
-    try {
-      return await releaser.uploadReleaseAsset({
-        url: endpoint.toString(),
-        size,
-        mime,
-        token: config.github_token,
-        data: fileUploadStream(fh),
-      });
-    } finally {
-      await fh.close();
-    }
-  };
-
-  const maybeRestoreAssetLabel = async (uploadedAsset: {
-    id?: number;
-    name?: string;
-    label?: string | null;
-    [key: string]: any;
-  }) => {
-    if (!uploadedAsset.name || uploadedAsset.name === name || !uploadedAsset.id) {
-      return uploadedAsset;
-    }
-
-    console.log(`✏️ Restoring asset label to ${name}...`);
-
-    const updateAssetLabel = async (assetId: number) => {
-      const { data } = await releaser.updateReleaseAsset({
-        owner,
-        repo,
-        asset_id: assetId,
-        name: uploadedAsset.name!,
-        label: name,
-      });
-      return data;
-    };
-
-    try {
-      return await updateAssetLabel(uploadedAsset.id);
-    } catch (error: unknown) {
-      const errorStatus = getErrorStatus(error);
-
-      if (errorStatus === 404 && releaseId !== undefined) {
-        try {
-          const latestAsset = await findReleaseAsset(
-            (currentAsset) =>
-              currentAsset.id === uploadedAsset.id || currentAsset.name === uploadedAsset.name,
-          );
-          if (latestAsset) {
-            return await updateAssetLabel(latestAsset.id);
-          }
-        } catch (refreshError) {
-          console.warn(`error refreshing release assets for ${name}: ${refreshError}`);
-        }
-      }
-
-      console.warn(`error updating release asset label for ${name}: ${error}`);
-      return uploadedAsset;
-    }
-  };
-
-  const handleUploadedAsset = async (resp: { status: number; data: any }) => {
-    const json = resp.data;
-    if (resp.status !== 201) {
-      throw new Error(
-        `Failed to upload release asset ${name}. received status code ${resp.status}\n${
-          json.message
-        }\n${JSON.stringify(json.errors)}`,
-      );
-    }
-    const assetWithLabel = await maybeRestoreAssetLabel(json);
-    console.log(`✅ Uploaded ${name}`);
-    return assetWithLabel;
-  };
-
-  try {
-    return await handleUploadedAsset(await uploadAsset());
-  } catch (error: unknown) {
-    const errorStatus = getErrorStatus(error);
-
-    if (isImmutableReleaseAssetUploadFailure(error)) {
-      throw new Error(immutableReleaseAssetUploadMessage(name, config.input_prerelease));
-    }
-
-    if (releaseId !== undefined && isReleaseAssetUpdateNotFound(error)) {
-      try {
-        const latestAsset = await findReleaseAsset((currentAsset) =>
-          releaseAssetMatchesName(name, currentAsset),
-        );
-        if (latestAsset) {
-          console.warn(
-            `error updating release asset metadata for ${name}: ${error}. Matching asset is present after refresh; continuing...`,
-          );
-          return latestAsset;
-        }
-      } catch (refreshError) {
-        console.warn(
-          `error refreshing release assets after metadata update failure: ${refreshError}`,
-        );
-      }
-    }
-
-    // Handle race conditions across concurrent workflows uploading the same asset.
-    if (
-      config.input_overwrite_files !== false &&
-      errorStatus === 422 &&
-      hasValidationErrorCode(error, 'already_exists') &&
-      releaseId !== undefined
-    ) {
-      console.log(
-        `⚠️ Asset ${name} already exists (race condition), refreshing assets and retrying once...`,
-      );
-      const latestAssets = await releaser.listReleaseAssets({
-        owner,
-        repo,
-        release_id: releaseId,
-      });
-      const latestAsset = latestAssets.find((currentAsset) =>
-        releaseAssetMatchesName(name, currentAsset),
-      );
-      if (latestAsset) {
-        await releaser.deleteReleaseAsset({
-          owner,
-          repo,
-          release_id: releaseId,
-          asset_id: latestAsset.id,
-        });
-        return await handleUploadedAsset(await uploadAsset());
-      }
-    }
-
-    throw error;
-  }
-};
-
 export const release = async (
   config: Config,
   releaser: Releaser,
   maxRetries: number = 3,
-): Promise<ReleaseResult> => {
-  if (maxRetries <= 0) {
-    console.log(`❌ Too many retries. Aborting...`);
-    throw new Error('Too many retries.');
-  }
+  files: readonly string[] = [],
+): Promise<ReleaseResult> =>
+  withRetries('Creating release', maxRetries, (remaining) =>
+    releaseAttempt(config, releaser, remaining, files),
+  );
 
+const releaseAttempt = async (
+  config: Config,
+  releaser: Releaser,
+  maxRetries: number,
+  files: readonly string[],
+): Promise<ReleaseResult | RetryFailure> => {
   const [owner, repo] = config.github_repository.split('/');
   const tag =
     normalizeTagName(config.input_tag_name) ||
     (isTag(config.github_ref) ? config.github_ref.replace('refs/tags/', '') : '');
 
-  const discussion_category_name = config.input_discussion_category_name;
-  const generate_release_notes = config.input_generate_release_notes;
-  const previous_tag_name = config.input_previous_tag;
-
-  if (generate_release_notes && previous_tag_name) {
-    console.log(`📝 Generating release notes using previous tag ${previous_tag_name}`);
+  if (config.input_generate_release_notes && config.input_previous_tag) {
+    console.log(`📝 Generating release notes using previous tag ${config.input_previous_tag}`);
   }
   let _release: Release | undefined;
   try {
@@ -734,112 +527,70 @@ export const release = async (
   }
 
   if (_release === undefined) {
-    return await createRelease(
-      tag,
-      config,
-      releaser,
-      owner,
-      repo,
-      discussion_category_name,
-      generate_release_notes,
-      maxRetries,
-      previous_tag_name,
-    );
+    return createRelease(tag, config, releaser, owner, repo, maxRetries);
   }
 
   try {
     const existingRelease = _release;
     console.log(`Found release ${existingRelease.name} (with id=${existingRelease.id})`);
 
-    const release_id = existingRelease.id;
-    let target_commitish: string;
-    if (
-      config.input_target_commitish &&
-      config.input_target_commitish !== existingRelease.target_commitish
-    ) {
-      console.log(
-        `Updating commit from "${existingRelease.target_commitish}" to "${config.input_target_commitish}"`,
-      );
-      target_commitish = config.input_target_commitish;
-    } else {
-      target_commitish = existingRelease.target_commitish;
-    }
-
-    const tag_name = tag;
-    const name = config.input_name || existingRelease.name || tag;
-    const workflowBody = releaseBody(config) || '';
-    const existingReleaseBody = existingRelease.body || '';
-    let body: string;
-    if (config.input_append_body && workflowBody && existingReleaseBody) {
-      body = existingReleaseBody + '\n' + workflowBody;
-    } else if (generate_release_notes && !config.input_append_body) {
-      // The generated block is added later; do not use the old block as its prefix.
-      body = workflowBody;
-    } else {
-      body = workflowBody || existingReleaseBody;
-    }
-
-    const prerelease =
-      config.input_prerelease !== undefined ? config.input_prerelease : existingRelease.prerelease;
-
-    const make_latest = config.input_make_latest;
-
-    if (
-      tag_name === existingRelease.tag_name &&
-      (!config.input_name || name === existingRelease.name) &&
-      body === existingReleaseBody &&
-      target_commitish === existingRelease.target_commitish &&
-      prerelease === existingRelease.prerelease &&
-      !generate_release_notes &&
-      make_latest === undefined &&
-      !discussion_category_name
-    ) {
+    const update = planUpdate(config, tag, releaseBody(config), existingRelease);
+    if (!update) {
       console.log(`Release ${tag} metadata is unchanged; skipping the release update`);
       return { release: existingRelease, created: false };
     }
 
+    // Avoid applying unrelated metadata edits when the asset plan is already invalid.
+    const overwrite = config.input_overwrite_files !== false;
+    const planned = files.length ? planReleaseAssets(files, existingRelease, overwrite) : undefined;
+    if (update.target_commitish !== existingRelease.target_commitish) {
+      console.log(
+        `Updating commit from "${existingRelease.target_commitish}" to "${update.target_commitish}"`,
+      );
+    }
     const release = await releaser.updateRelease(
-      {
-        owner,
-        repo,
-        release_id,
-        tag_name,
-        target_commitish,
-        name,
-        body,
-        draft: existingRelease.draft,
-        prerelease,
-        discussion_category_name,
-        generate_release_notes,
-        make_latest,
-        previous_tag_name,
-      },
+      { owner, repo, release_id: existingRelease.id, ...update },
       existingRelease.target_commitish,
     );
+    if (planned) {
+      if (release.data.id !== existingRelease.id)
+        throw new Error('Release ID changed during metadata update');
+      const refreshed = planReleaseAssets(files, release.data, overwrite);
+      for (const file of files) {
+        if (planned.get(file)?.id !== refreshed.get(file)?.id) {
+          throw new Error(
+            `Release asset identity changed during metadata update: ${file}. Check the inventory before retrying.`,
+          );
+        }
+      }
+    }
     return {
-      release: release.data,
+      release:
+        existingRelease.immutable === true ? { ...release.data, immutable: true } : release.data,
       created: false,
     };
   } catch (error) {
-    if (error instanceof ReleaseCreationError) {
-      throw error;
-    }
+    if (error instanceof ReleaseNotesError) throw error;
     if (getErrorStatus(error) !== 404) {
       console.log(`⚠️ Unexpected error updating GitHub release for tag ${tag}: ${error}`);
       throw error;
     }
 
-    return await createRelease(
-      tag,
-      config,
-      releaser,
-      owner,
-      repo,
-      discussion_category_name,
-      generate_release_notes,
-      maxRetries,
-      previous_tag_name,
-    );
+    // A PATCH 404 can also mean a rejected write. Check the original ID
+    // (even for older drafts), then look for a concurrent replacement.
+    let original;
+    try {
+      original = await releaser.getRelease({ owner, repo, release_id: _release.id });
+    } catch (lookupError) {
+      if (getErrorStatus(lookupError) !== 404) throw lookupError;
+    }
+    if (original || (await findTagFromReleases(releaser, owner, repo, tag, 0))) throw error;
+    const matches = await recentReleasesByTag(releaser, owner, repo, tag, {
+      requireReadableMatches: true,
+    });
+    if (matches.length) throw error;
+
+    return createRelease(tag, config, releaser, owner, repo, maxRetries);
   }
 };
 
@@ -863,28 +614,25 @@ export const finalizeRelease = async (
     return release;
   }
 
-  if (maxRetries <= 0) {
-    console.log(`❌ Too many retries. Aborting...`);
-    throw new Error('Too many retries.');
-  }
-
   const [owner, repo] = config.github_repository.split('/');
-  try {
-    const { data } = await releaser.finalizeRelease({
-      owner,
-      repo,
-      release_id: release.id,
-      make_latest: config.input_make_latest,
-      discussion_category_name: config.input_discussion_category_name,
-    });
+  // An interrupted PATCH may already have published the draft. Do not replay it.
+  return withRetries('Finalizing release', Math.min(1, maxRetries), async () => {
+    try {
+      const { data } = await releaser.finalizeRelease({
+        owner,
+        repo,
+        release_id: release.id,
+        make_latest: config.input_make_latest,
+        discussion_category_name: config.input_discussion_category_name,
+      });
 
-    return data;
-  } catch (error) {
-    console.warn(`error finalizing release: ${error}`);
+      return data;
+    } catch (error) {
+      if (!releaseWasCreated || !release.draft || !isTagCreationBlockedError(error)) {
+        return new RetryFailure(error);
+      }
 
-    if (releaseWasCreated && release.draft && isTagCreationBlockedError(error)) {
       let deleted = false;
-
       try {
         console.log(
           `🧹 Deleting draft release ${release.id} for tag ${release.tag_name} because tag creation is blocked by repository rules...`,
@@ -906,45 +654,7 @@ export const finalizeRelease = async (
         `Tag creation for ${release.tag_name} is blocked by repository rules. ${cleanupResult}`,
       );
     }
-
-    console.log(`retrying... (${maxRetries - 1} retries remaining)`);
-    return finalizeRelease(config, releaser, release, releaseWasCreated, maxRetries - 1);
-  }
-};
-
-/**
- * Lists assets belonging to a release.
- *
- * @param config - Release configuration as specified by user
- * @param releaser - The GitHub API wrapper for release operations
- * @param release - The existing release to be checked
- * @param maxRetries - The maximum number of attempts
- */
-export const listReleaseAssets = async (
-  config: Config,
-  releaser: Releaser,
-  release: Release,
-  maxRetries: number = 3,
-): Promise<Array<{ id: number; name: string; [key: string]: any }>> => {
-  if (maxRetries <= 0) {
-    console.log(`❌ Too many retries. Aborting...`);
-    throw new Error('Too many retries.');
-  }
-
-  const [owner, repo] = config.github_repository.split('/');
-  try {
-    const assets = await releaser.listReleaseAssets({
-      owner,
-      repo,
-      release_id: release.id,
-    });
-
-    return assets;
-  } catch (error) {
-    console.warn(`error listing assets of release: ${error}`);
-    console.log(`retrying... (${maxRetries - 1} retries remaining)`);
-    return listReleaseAssets(config, releaser, release, maxRetries - 1);
-  }
+  });
 };
 
 /**
@@ -1004,20 +714,17 @@ export async function findTagFromReleases(
 const CREATED_RELEASE_DISCOVERY_RETRY_DELAY_MS = 1000;
 const RECENT_RELEASE_SCAN_PAGES = 2;
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function recentReleasesByTag(
   releaser: Releaser,
   owner: string,
   repo: string,
   tag: string,
+  options?: { requireReadableMatches: boolean },
 ): Promise<Release[]> {
   const matches: Release[] = [];
   let pages = 0;
 
-  for await (const page of releaser.releaseCandidatePages({ owner, repo, tag })) {
+  for await (const page of releaser.releaseCandidatePages({ owner, repo, tag, ...options })) {
     matches.push(...page.data.filter((release) => release.tag_name === tag));
     pages += 1;
 
@@ -1089,19 +796,10 @@ async function canonicalizeCreatedRelease(
   const attempts = Math.max(maxRetries, 1);
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    let releaseByTag: Release | undefined;
-    try {
-      releaseByTag = await findTagFromReleases(releaser, owner, repo, tag, 0);
-    } catch (error) {
-      console.warn(`error reloading release for tag ${tag}: ${error}`);
-    }
-
-    let recentReleases: Release[] = [];
-    try {
-      recentReleases = await recentReleasesByTag(releaser, owner, repo, tag);
-    } catch (error) {
-      console.warn(`error listing recent releases for tag ${tag}: ${error}`);
-    }
+    // Poll only a successful but still-empty discovery. The adapter already
+    // exhausted its read budget or rejected a non-retryable error.
+    const releaseByTag = await findTagFromReleases(releaser, owner, repo, tag, 0);
+    const recentReleases = await recentReleasesByTag(releaser, owner, repo, tag);
 
     const canonicalRelease = pickCanonicalRelease(recentReleases, releaseByTag);
     if (canonicalRelease) {
@@ -1149,56 +847,66 @@ async function createRelease(
   releaser: Releaser,
   owner: string,
   repo: string,
-  discussion_category_name: string | undefined,
-  generate_release_notes: boolean | undefined,
   maxRetries: number,
-  previous_tag_name: string | undefined,
-): Promise<ReleaseResult> {
-  const tag_name = tag;
-  const name = config.input_name || tag;
-  const body = releaseBody(config);
-  const prerelease = config.input_prerelease;
-  const draft = prerelease === true ? config.input_draft === true : true;
-  const target_commitish = config.input_target_commitish;
-  const make_latest = config.input_make_latest;
+): Promise<ReleaseResult | RetryFailure> {
+  const creation = planCreation(config, tag, releaseBody(config));
+  const {
+    tag_name,
+    target_commitish,
+    discussion_category_name,
+    name,
+    body,
+    draft,
+    prerelease,
+    generate_release_notes,
+    make_latest,
+  } = creation;
   let commitMessage: string = '';
   if (target_commitish) {
     commitMessage = ` using commit "${target_commitish}"`;
   }
   console.log(`👩‍🏭 Creating new GitHub release for tag ${tag_name}${commitMessage}...`);
+  let createdRelease: Release;
   try {
-    const createdRelease = await releaser.createRelease({
-      owner,
-      repo,
-      tag_name,
-      name,
-      body,
-      draft,
-      prerelease,
-      target_commitish,
-      discussion_category_name,
-      generate_release_notes,
-      make_latest,
-      previous_tag_name,
-    });
-    const canonicalRelease = await canonicalizeCreatedRelease(
-      releaser,
-      owner,
-      repo,
-      tag_name,
-      createdRelease.data,
-      maxRetries,
-    );
-    return {
-      release: canonicalRelease,
-      created: canonicalRelease.id === createdRelease.data.id,
-    };
+    createdRelease = (await releaser.createRelease({ owner, repo, ...creation })).data;
   } catch (error: unknown) {
+    if (error instanceof ReleaseNotesError) throw error;
     const errorStatus = getErrorStatus(error);
-    // presume a race with competing matrix runs
+    if (errorStatus === 422 && hasValidationErrorCode(error, 'already_exists')) {
+      console.log('⚠️ Release already exists (race condition detected).');
+      return new RetryFailure(error);
+    }
+    if (errorStatus === 401 || errorStatus === 429) throw error;
+    if (errorStatus !== 403 && errorStatus !== 404 && errorStatus !== 422) {
+      // A lost response does not authorize a second POST. Only accept a visible
+      // matching result; ownership is uncertain, so never clean it up as ours.
+      if (errorStatus !== undefined && errorStatus >= 500 && errorStatus < 600) {
+        const found = await findTagFromReleases(releaser, owner, repo, tag, maxRetries);
+        if (
+          found &&
+          found.tag_name === tag &&
+          found.name === name &&
+          found.draft === draft &&
+          found.prerelease === Boolean(prerelease) &&
+          !generate_release_notes &&
+          (found.body ?? '') === limitedBody(body ?? '') &&
+          (!target_commitish || found.target_commitish === target_commitish) &&
+          !discussion_category_name &&
+          make_latest === undefined
+        ) {
+          return { release: found, created: false };
+        }
+      }
+      throw new RetryExhaustedError(
+        'Creating release',
+        1,
+        Number.isInteger(errorStatus) ? errorStatus : undefined,
+        error,
+      );
+    }
+
     console.log(`⚠️ GitHub release failed with status: ${errorStatus}`);
     console.log(errorMessage(error));
-
     switch (errorStatus) {
       case 403:
         console.log(
@@ -1212,22 +920,21 @@ async function createRelease(
         throw new ReleaseCreationError(diagnostic, error);
 
       case 422:
-        // Check if this is a race condition with "already_exists" error
-        if (hasValidationErrorCode(error, 'already_exists')) {
-          console.log(
-            '⚠️ Release already exists (race condition detected), retrying to find and update existing release...',
-          );
-          // Don't throw - allow retry to find existing release
-        } else {
-          console.log('Skip retry - validation failed');
-          throw error;
-        }
-        break;
+        console.log('Skip retry - validation failed');
+        throw error;
     }
-
-    console.log(`retrying... (${maxRetries - 1} retries remaining)`);
-    return release(config, releaser, maxRetries - 1);
   }
+
+  // A failure reconciling a confirmed POST is never a create failure.
+  const canonical = await canonicalizeCreatedRelease(
+    releaser,
+    owner,
+    repo,
+    tag_name,
+    createdRelease,
+    maxRetries,
+  );
+  return { release: canonical, created: canonical.id === createdRelease.id };
 }
 
 function isTagCreationBlockedError(error: unknown): boolean {

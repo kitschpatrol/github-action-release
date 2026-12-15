@@ -1,3 +1,25 @@
+## 3.1.0
+
+This release adds three outputs for downstream steps, bounds upload resource use and checks the provider's asset inventory before publishing a draft. It keeps the Node 24 runtime and existing input defaults.
+
+**Before upgrading:** give each asset a unique filename, including after provider normalization. Distinct paths with conflicting names now fail instead of letting the last upload win. Overlapping globs that select the same path still upload it once. A rejected upload, ambiguous replacement or unresolved upload ID fails the step rather than reporting an unverified result.
+
+**Replacement tradeoff:** uploads of new files can overlap more than replacements. Replacing many existing files can take longer than in v3.0.6 because the action limits unresolved replacements to eight per invocation. This is not rollback protection. Keep one publisher per release and inspect the inventory after an interruption.
+
+- Use `created` and `tag_name` to distinguish a newly created release from a reused one, and `body` to read the final release notes (#900, #901).
+- Replacement now checks the local file before deleting the old asset. Parallel uploads are bounded and active uploads finish before an error is reported. Replacement is still non-atomic; use one publisher per release (#888, #889).
+- A display label or duplicate-upload error no longer authorizes deleting another asset (#914).
+- Refuse prohibited changes to known immutable releases. Stop new deletions at terminal response headers and report unresolved original IDs after in-flight work drains (#916, #917).
+- Preserve omitted titles, distinguish note-generation errors from missing releases, and keep all 125,000 Unicode characters before truncating with a warning (#892, #893, #895).
+- Improve retry diagnostics and transient read handling. Check uploaded IDs and available SHA-256 digests before publishing drafts. Incomplete listings are refreshed once; unresolved uploads fail the step (#915).
+- Reject failed POSTs and mismatched digests instead of claiming an unconfirmed asset. Label recovery only touches the uploaded ID. Providers without digests remain supported (#905, #906).
+- Stop polling when post-create reads exhaust their budget or encounter access errors. A lost creation response is reconciled against the actual truncated notes (#908).
+- Let small files upload in parallel without keeping each file open for the whole request. Large files still stream, and `preserve_order` remains strictly sequential.
+
+## 3.0.6
+
+- maintenance release with updated dependencies
+
 ## 3.0.5
 
 Release reruns now replace generated notes instead of duplicating them, and asset-only runs skip unchanged release metadata. Explicitly requested edits still fail if GitHub denies them. Draft discovery avoids downloading unrelated releases' asset lists, and overlapping file patterns upload each matched path once.
